@@ -67,6 +67,8 @@ class PlayerActivity : AppCompatActivity() {
     private var currentPlaybackId = ""
     private var playbackPolicy = ""
     private var prepared = false
+    private var learningSessionId = java.util.UUID.randomUUID().toString()
+    private var learningSessionItem = ""
     private var reportedStartedId = ""
     private var transcode = false
     private var playbackMethod = "DirectPlay"
@@ -999,7 +1001,9 @@ class PlayerActivity : AppCompatActivity() {
                         launchStreamUrl(streamPath, compatible = true)
                     }
                 }
+                override fun onIsPlayingChanged(isPlaying: Boolean) { if (isPlaying) learningEvent("play") }
                 override fun onPlayerError(error: PlaybackException) {
+                    learningEvent("failure")
                     android.util.Log.e("HomeStream", "Stream download playback error: ${error.errorCodeName}")
                     if (!compatible && error.errorCode in setOf(
                         PlaybackException.ERROR_CODE_DECODING_FAILED,
@@ -1297,6 +1301,7 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         }
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            if (isPlaying) learningEvent("play")
                             val code = syncRoomCode
                             val activeItemId = currentPlaybackId.ifBlank { media.playbackId }
                             if (code != null && !applyingSyncPlay && prepared) {
@@ -1352,6 +1357,7 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         }
                         override fun onPlayerError(error: PlaybackException) {
+                            learningEvent("failure")
                             android.util.Log.e("HomeStream", "Playback error encountered: ${error.errorCodeName} (${error.errorCode})")
                             position = currentMediaPositionMs()
                             if (isStreamingDownload) {
@@ -2271,6 +2277,14 @@ class PlayerActivity : AppCompatActivity() {
         clearMessages()
         startLocal()
     }
+    private fun learningEvent(event: String) {
+        if (!::media.isInitialized || media.source == "youtube") return
+        val activeId = currentPlaybackId.ifBlank { media.playbackId }
+        if (learningSessionItem != activeId) { learningSessionItem = activeId; learningSessionId = java.util.UUID.randomUUID().toString() }
+        val session = learningSessionId
+        lifecycleScope.launch { runCatching { RecommendationTelemetry.event(api, media, event, session, activeId) } }
+    }
+
     private fun reportStarted() {
         if (reportedStartedId == currentPlaybackId) return
         reportedStartedId = currentPlaybackId
@@ -2308,6 +2322,9 @@ class PlayerActivity : AppCompatActivity() {
         if (client != null && client.mediaInfo?.customData?.optString("itemId") != activeId) return
         if (client != null) position = client.approximateStreamPosition else if (player != null) position = currentMediaPositionMs()
         val snapshot = position
+        if (learningSessionItem != activeId) { learningSessionItem = activeId; learningSessionId = java.util.UUID.randomUUID().toString() }
+        val sessionId = learningSessionId
+        val recommendation = media.json.optJSONObject("recommendation")
         val recordedAt = System.currentTimeMillis()
         val paused = client?.isPaused ?: (player?.isPlaying == false)
         val launcherItem = episodes.items.firstOrNull { it.playbackId == activeId } ?: media
@@ -2318,7 +2335,7 @@ class PlayerActivity : AppCompatActivity() {
         // A final report must survive Activity destruction (Back/rotation).
         (application as HomeStreamApplication).enqueuePlaybackReport {
             if (launcherScope.isNotBlank()) runCatching { WatchNext.record(applicationContext, launcherMedia, snapshot, launcherDuration, launcherScope) }
-            runCatching { api.progress(activeId, snapshot, paused, stopped, started, recordedAt) }.onSuccess {
+            runCatching { api.progress(activeId, snapshot, paused, stopped, started, recordedAt, sessionId, recommendation) }.onSuccess {
                 if (stopped) (application as HomeStreamApplication).playbackProgressSaved.tryEmit(Unit)
             }.onFailure {
                 OfflineMediaStore(applicationContext, ServerSettings(applicationContext)).queueOfflineProgress(activeId, snapshot)

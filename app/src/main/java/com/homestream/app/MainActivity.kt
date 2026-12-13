@@ -107,6 +107,8 @@ class MainActivity : AppCompatActivity() {
     private var heroRotationJob: Job? = null
     private var currentTab = "home"
     private var screen = "home"
+    private var youtubeEnabled = true
+    private var featureCheck: Job? = null
     private var generation = 0
     private var policyMonitor: Job? = null
     private var policyCheck: Job? = null
@@ -317,7 +319,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         hubJob?.cancel(); hubSearch?.cancel()
-        policyMonitor?.cancel(); policyCheck?.cancel()
+        policyMonitor?.cancel(); policyCheck?.cancel(); featureCheck?.cancel()
         sessionsJob?.cancel()
         trailerPlayer?.pause()
         heroRotationJob?.cancel()
@@ -327,6 +329,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        featureCheck?.cancel()
+        val featureServer = settings.serverIdentity
+        featureCheck = lifecycleScope.launch {
+            try {
+                val capabilities = api.call("capabilities")
+                if (settings.serverIdentity == featureServer) applyServerCapabilities(capabilities)
+            } catch (error: kotlinx.coroutines.CancellationException) { throw error }
+            catch (_: Exception) { /* Keep the last known navigation during a network interruption. */ }
+        }
         if (playbackWasLaunched) playbackProgressChanged = true
         if (settings.token.isNotBlank()) {
             lifecycleScope.launch { runCatching { OfflineMediaStore(this@MainActivity, settings).syncPendingProgress(api) } }
@@ -347,6 +358,20 @@ class MainActivity : AppCompatActivity() {
                 loadTab(currentTab)
             }
         }
+    }
+
+    private fun applyServerCapabilities(capabilities: JSONObject) {
+        val enabled = capabilities.optBoolean("youtubeEnabled", true)
+        if (youtubeEnabled == enabled) return
+        youtubeEnabled = enabled
+        if (screen == "youtube" && !enabled) { loadTab("home"); return }
+        if (!::root.isInitialized) return
+        val previous = root.findViewById<View>(R.id.phone_bottom_navigation) ?: return
+        val parent = previous.parent as? ViewGroup ?: return
+        val index = parent.indexOfChild(previous)
+        val layout = previous.layoutParams
+        parent.removeView(previous)
+        parent.addView(createFloatingBottomNav(), index, layout)
     }
 
     private fun verifyProfilePolicy() {
@@ -812,7 +837,7 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        items.forEach { navItem ->
+        items.filter { it.title != "YouTube" || youtubeEnabled }.forEach { navItem ->
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                 setPadding(dp(2), dp(6), dp(2), dp(6))
@@ -854,7 +879,7 @@ class MainActivity : AppCompatActivity() {
             "Music Hub" to { loadTab("music") },
             "YouTube Hub" to { loadYouTube() },
             "Active Downloads" to { loadDownloads() }
-        ).filter { (it.first !in listOf("Music Hub", "YouTube Hub", "Active Downloads")) || !settings.isKids }
+        ).filter { (it.first != "YouTube Hub" || youtubeEnabled) && ((it.first !in listOf("Music Hub", "YouTube Hub", "Active Downloads")) || !settings.isKids) }
         AlertDialog.Builder(this).setTitle("Browse more")
             .setItems(destinations.map { it.first }.toTypedArray()) { _, index -> destinations[index].second() }
             .setNegativeButton("Back", null).show()
@@ -907,7 +932,7 @@ class MainActivity : AppCompatActivity() {
             val popup = android.widget.PopupMenu(this, anchor)
             if (settings.canUseProfiles) popup.menu.add(0, 1, 0, "Switch Profile")
             if (!settings.isKids) {
-                popup.menu.add(0, 2, 1, "YouTube")
+                if (youtubeEnabled) popup.menu.add(0, 2, 1, "YouTube")
                 popup.menu.add(0, 3, 2, "Books")
                 popup.menu.add(0, 4, 3, "Downloads")
             }
@@ -1025,7 +1050,7 @@ class MainActivity : AppCompatActivity() {
         heroRotationJob?.cancel()
         currentTab = tab
         screen = tab
-        fetch("home") { data ->
+        fetch("home", mapOf("pageSize" to "6")) { data ->
             if (data.optBoolean("isDemoMode")) {
                 message("DEMO LIBRARY • Add media libraries on your HomeStream server to play your media.")
             }
@@ -1077,13 +1102,9 @@ class MainActivity : AppCompatActivity() {
                     val saved = Watchlist(this, settings).items()
                     if (saved.isNotEmpty()) mediaRow("My List", saved)
                     ordered.clear()
-                    addRow("top-10")
-                    homeRows.filter { it.optString("id").startsWith("recommended") }.forEach { ordered[it.optString("id")] = it }
-                    listOf("trending-tmdb", "recent-movies", "recent-series").forEach { addRow(it) }
-                    homeRows.filter { it.optString("id") != "continue-watching" }.forEach { ordered.putIfAbsent(it.optString("id"), it) }
+                    homeRows.filter { it.optString("id") != "continue-watching" }.forEach { ordered[it.optString("id")] = it }
                     ordered.values.forEach { row -> mediaRow(row.optString("title"), row.mediaList("items")) }
-                    // The web home feed appends the same discovery genre rows.
-                    loadCategorySectionsIntoContent("requests")
+                    attachHomeContinuation(data, content)
                 }
                 "series" -> {
                     // Continue watching TV
@@ -1125,6 +1146,82 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun attachHomeContinuation(data: JSONObject, target: LinearLayout) {
+        val boundProfile = settings.profile
+        val cursor = data.optString("nextCursor")
+        if (cursor.isBlank()) return
+        val seen = (0 until (data.optJSONArray("sections")?.length() ?: 0)).map { data.getJSONArray("sections").getJSONObject(it).optString("id") }.toMutableSet()
+        val sentinel = View(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        fun validScreen() = sentinel.parent === content && settings.profile == boundProfile
+        var loading = false
+        var retryDelay = 2000L
+        var retryAfter = 0L
+        target.addView(sentinel, LinearLayout.LayoutParams(-1, dp(1)))
+        var checkVisible: () -> Unit = {}
+        fun loadMore() {
+            if (!validScreen() || !sentinel.isAttachedToWindow || loading || android.os.SystemClock.uptimeMillis() < retryAfter) return
+            loading = true
+            lifecycleScope.launch {
+                try {
+                    if (data.optBoolean("recommendationsPending")) delay(2000)
+                    if (!validScreen() || !sentinel.isAttachedToWindow) return@launch
+                    val page = try {
+                        api.call("home", mapOf("pageSize" to "6", "cursor" to cursor))
+                    } catch (error: HomeStreamApi.ResponseException) {
+                        if (error.statusCode != 409) throw error
+                        // Restart pagination, retaining the user's visible rows and scroll position.
+                        if (!validScreen() || !sentinel.isAttachedToWindow) return@launch
+                        api.invalidate("home", mapOf("pageSize" to "6"))
+                        api.call("home", mapOf("pageSize" to "6"))
+                    }
+                    if (!validScreen() || !sentinel.isAttachedToWindow) return@launch
+                    val host = sentinel.parent as? LinearLayout ?: return@launch
+                    host.removeView(sentinel)
+                    val rows = page.optJSONArray("sections")
+                    for (index in 0 until (rows?.length() ?: 0)) { val row = rows!!.getJSONObject(index); if (seen.add(row.optString("id"))) mediaRow(row.optString("title"), row.mediaList("items"), isContinueWatching = row.optString("id") == "continue-watching", parent = host) }
+                    // Carry the set of rendered IDs through the next cursor page without repeating utility rows.
+                    val rendered = org.json.JSONArray().apply { seen.forEach { put(JSONObject().put("id", it)) } }
+                    attachHomeContinuation(JSONObject(page.toString()).put("sections", rendered), host)
+                } catch (error: Exception) {
+                    if (error is kotlinx.coroutines.CancellationException) return@launch
+                    if (validScreen()) {
+                        loading = false
+                        retryAfter = android.os.SystemClock.uptimeMillis() + retryDelay
+                        lifecycleScope.launch { delay(retryDelay); retryDelay = (retryDelay * 2).coerceAtMost(30000L); checkVisible() }
+                    }
+                }
+            }
+        }
+        checkVisible = {
+            if (validScreen() && sentinel.isAttachedToWindow && sentinel.isLaidOut && sentinel.isShown) {
+                val location = IntArray(2); sentinel.getLocationOnScreen(location)
+                val window = android.graphics.Rect(); sentinel.getWindowVisibleDisplayFrame(window)
+                if (data.optBoolean("recommendationsPending") || location[1] <= window.bottom + dp(800)) loadMore()
+            }
+        }
+        val observer = android.view.ViewTreeObserver.OnScrollChangedListener { sentinel.post { checkVisible() } }
+        val layoutObserver = android.view.ViewTreeObserver.OnGlobalLayoutListener { checkVisible() }
+        sentinel.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) {
+                view.viewTreeObserver.addOnScrollChangedListener(observer)
+                view.viewTreeObserver.addOnGlobalLayoutListener(layoutObserver)
+                view.post { checkVisible() }
+            }
+            override fun onViewDetachedFromWindow(view: View) {
+                if (view.viewTreeObserver.isAlive) {
+                    view.viewTreeObserver.removeOnScrollChangedListener(observer)
+                    view.viewTreeObserver.removeOnGlobalLayoutListener(layoutObserver)
+                }
+            }
+        })
+        if (sentinel.isAttachedToWindow) {
+            sentinel.viewTreeObserver.addOnScrollChangedListener(observer)
+            sentinel.viewTreeObserver.addOnGlobalLayoutListener(layoutObserver)
+            sentinel.post { checkVisible() }
+        }
+
     }
 
     private fun loadCategorySectionsIntoContent(type: String) {
@@ -1535,9 +1632,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(gutter, dp(if (isTelevision()) 6 else 10), gutter, dp(if (isTelevision()) 2 else 4))
             setTag(R.id.browse_key, "heading:$title"); setTag(R.id.browse_signature, title)
         })
-        val row = LinearLayout(this).apply { setPadding(gutter, dp(2), gutter, dp(if (isTelevision()) 2 else 6)); clipChildren = false }
-
-        items.forEachIndexed { index, item ->
+        fun buildCard(index: Int): View {
+            val item = RecommendationTelemetry.item(items[index], title, settings.profile)
             val card = column().apply {
                 if (isTelevision()) {
                     setPadding(dp(4), dp(3), dp(4), dp(4))
@@ -1561,6 +1657,7 @@ class MainActivity : AppCompatActivity() {
                     false
                 }
                 setOnClickListener {
+                    if (!isContinueWatching && item.source != "youtube") lifecycleScope.launch { runCatching { RecommendationTelemetry.event(api, item, "detail") } }
                     // Tapping Continue Watching or YouTube jumps straight to playback at saved position!
                     if (isContinueWatching || item.source == "youtube") {
                         play(item)
@@ -1584,7 +1681,7 @@ class MainActivity : AppCompatActivity() {
             val posterImg = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                load(api.absolute(if (isTelevision()) item.backdrop else item.poster)) {
+                load(ArtworkUrls.card(api.absolute(if (isTelevision()) item.backdrop else item.poster))) {
                     crossfade(true); error(R.drawable.ic_homestream)
                 }
             }
@@ -1698,13 +1795,21 @@ class MainActivity : AppCompatActivity() {
             }
 
             val totalWidth = (if (isTopTen && !isTelevision() && index < 10) cardWidth + dp(18) else cardWidth) + card.paddingLeft + card.paddingRight
-            row.addView(card, LinearLayout.LayoutParams(totalWidth, -2).apply { setMargins(0, 0, dp(8), 0) })
+            card.layoutParams = FrameLayout.LayoutParams(totalWidth, -2).apply { marginEnd = dp(8) }
+            RecommendationTelemetry.watch(card, item, settings.profile) { exposed -> lifecycleScope.launch { runCatching { RecommendationTelemetry.event(api, exposed, "impression") } } }
+            return card
         }
-
-        parent.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false; clipChildren = false; addView(row)
+        parent.addView(RecyclerView(this).apply {
+            layoutManager = androidx.recyclerview.widget.LinearLayoutManager(this@MainActivity, RecyclerView.HORIZONTAL, false).apply { initialPrefetchItemCount = 3 }
+            clipToPadding = false; clipChildren = false; setPadding(gutter, dp(2), gutter, dp(6))
             setTag(R.id.browse_key, "row:$title")
-        })
+            adapter = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+                override fun getItemCount() = items.size
+                override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder = object : RecyclerView.ViewHolder(FrameLayout(this@MainActivity).apply { layoutParams = RecyclerView.LayoutParams(-2, -1) }) {}
+                override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) { (holder.itemView as FrameLayout).apply { removeAllViews(); addView(buildCard(position)) } }
+                override fun onViewRecycled(holder: RecyclerView.ViewHolder) { (holder.itemView as FrameLayout).removeAllViews() }
+            }
+        }, LinearLayout.LayoutParams(-1, dp(if (isTelevision()) 150 else if (isContinueWatching || items.all { it.source == "youtube" }) 170 else 210)))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1718,7 +1823,7 @@ class MainActivity : AppCompatActivity() {
         val path = "media/${android.net.Uri.encode(item.id)}"
         api.seed(path, JSONObject().put("item", item.json))
         fetch(path) { data ->
-            val full = Media(data.getJSONObject("item"))
+            val full = Media(JSONObject(data.getJSONObject("item").toString()).apply { item.json.optJSONObject("recommendation")?.let { put("recommendation", it) } })
             lastDetails = full
 
             // 1. Trailer / Preview Header Area
@@ -1831,6 +1936,7 @@ class MainActivity : AppCompatActivity() {
                     lifecycleScope.launch {
                         val added = list.syncToggle(full, api)
                         text = if (added) "✓ My List" else "+ My List"
+                        catalogCache.clear(); playbackProgressChanged = true
                     }
                 }
             }
@@ -2354,7 +2460,7 @@ class MainActivity : AppCompatActivity() {
                     val item = filtered[position]
                     holder.title.text = (if (item.json.optBoolean("played")) "✓ " else "") + item.title
                     holder.itemView.contentDescription = item.title + if (item.json.optBoolean("played")) ", watched" else ", unwatched"
-                    holder.image.load(api.absolute(item.poster)) { error(R.drawable.ic_homestream) }
+                    holder.image.load(ArtworkUrls.card(api.absolute(item.poster))) { error(R.drawable.ic_homestream) }
                     holder.itemView.setOnClickListener { details(item) }
                 }
             }
@@ -2631,6 +2737,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun play(item: Media, fromBeginning: Boolean = false) {
+        if (item.source != "youtube") lifecycleScope.launch { runCatching { RecommendationTelemetry.event(api, item, "attempt") } }
         if (item.source == "youtube" && item.json.optBoolean("isMix") && item.json.optString("mixPlaylistId").isNotBlank()) {
             val listId = item.json.optString("mixPlaylistId")
             val seedId = item.json.optString("videoId").ifBlank { item.id.removePrefix("yt-") }
@@ -3382,7 +3489,10 @@ class MainActivity : AppCompatActivity() {
                 if (generation != current) return@launch
                 screenLoading = false
                 if (rendered != null) {
-                    if (rendered != data.toString()) updateBrowseContent(data, draw)
+                    // A paged Home snapshot owns its visible row order until the user leaves it.
+                    // Its continuation can recover expired cursors without replacing expanded content.
+                    val retainedHome = path == "home" && JSONObject(rendered!!).let { it.has("feedId") || it.has("nextCursor") }
+                    if (!retainedHome && rendered != data.toString()) updateBrowseContent(data, draw)
                     return@launch
                 }
                 content.removeAllViews(); draw(data)
@@ -4822,6 +4932,7 @@ class MainActivity : AppCompatActivity() {
             "maintenance" to "Maintenance",
             "modules" to "Modules",
             "downloads" to "Downloads",
+            "diagnostics" to "Diagnostics",
             "system" to "System"
         ).forEach { (key, labelTxt) ->
             pillRow.addView(categoryPill(labelTxt, active = adminPanelTab == key) { adminPanel(key) })
@@ -4838,14 +4949,41 @@ class MainActivity : AppCompatActivity() {
         work = lifecycleScope.launch {
             try {
                 when (adminPanelTab) {
+                    "diagnostics" -> {
+                        val data = api.call("recommendations", mapOf("metrics" to "true"))
+                        if (screen != "admin-panel" || adminPanelTab != "diagnostics") return@launch
+                        host.removeAllViews()
+                        RecommendationDiagnostics.sections(data).forEach { section ->
+                            val card = adminCard(section.title)
+                            section.rows.forEachIndexed { index, text ->
+                                if (index > 0) card.addView(divider())
+                                card.addView(label(text, 12.5f).apply { setPadding(0, dp(6), 0, dp(6)) })
+                            }
+                            host.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+                        }
+                    }
                     "modules" -> {
                         val data = api.call("integrations")
                         if (screen != "admin-panel" || adminPanelTab != "modules") return@launch
                         host.removeAllViews()
+                        val youtubeSwitch = android.widget.Switch(this@MainActivity).apply {
+                            text = "YouTube section"; setTextColor(Color.WHITE)
+                            isChecked = data.optJSONObject("features")?.optBoolean("youtubeEnabled", true) != false
+                            setOnCheckedChangeListener { _, enabled ->
+                                isEnabled = false
+                                lifecycleScope.launch {
+                                    runCatching { api.call("integrations", body = JSONObject().put("integration", "youtube").put("action", "save").put("enabled", enabled)) }
+                                        .onSuccess { youtubeEnabled = enabled; toast("YouTube setting saved") }
+                                        .onFailure { toast(it.message ?: "Unable to save YouTube setting") }
+                                    adminPanel("modules")
+                                }
+                            }
+                        }
+                        host.addView(youtubeSwitch)
                         val list = data.objects("integrations")
                         val configured = list.count { it.optBoolean("configured") }
                         val catMap = mapOf(
-                            "tmdb" to "media",
+                            "tmdb" to "media", "trakt" to "media",
                             "radarr" to "media", "sonarr" to "media",
                             "slskd" to "music_books", "spotify" to "music_books", "bookshelf" to "music_books",
                             "qbittorrent" to "downloaders",
@@ -5507,9 +5645,13 @@ class MainActivity : AppCompatActivity() {
             if (id == "spotify") "Spotify Client ID" else "HTTP(S) URL; blank disconnects",
             integration.optString("url"),
         ).apply {
-            if (id == "tmdb") visibility = View.GONE
+            if (id == "tmdb" || id == "trakt") visibility = View.GONE
         }
-        val secret = field(if (integration.optBoolean("credentialSet")) "Credential saved; blank preserves" else "Credential", secret = true)
+        val secret = field(if (id == "trakt") "Trakt Client ID; blank preserves saved ID" else if (integration.optBoolean("credentialSet")) "Credential saved; blank preserves" else "Credential", secret = true)
+        val traktSwitch = if (id == "trakt") android.widget.CheckBox(this).apply {
+            text = "Use Trakt suggestions"; setTextColor(Color.WHITE); isChecked = integration.optBoolean("enabled", true); form.addView(this)
+        } else null
+        if (id == "trakt") form.addView(label("Public suggestions only. No viewing history upload. HomeStream uses Trakt but is not endorsed or certified by Trakt.", 12f))
         val username = if (id == "qbittorrent") field("Username", integration.optString("username")) else null
         val path = if (username != null) field("Backend downloads path", downloadsPath) else null
         val booksPathField = if (id == "bookshelf") field("Backend books path", booksPath) else null
@@ -5551,7 +5693,7 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Cancel", null).setPositiveButton("Save", null).setNeutralButton("Test", null).create()
         dialog.setOnShowListener {
             fun submit(action: String) {
-                if (id !in listOf("spotify", "tmdb")) {
+                if (id !in listOf("spotify", "tmdb", "trakt")) {
                     val parsed = url.text.toString().trim().toHttpUrlOrNull()
                     if (url.text.isNotBlank() && (parsed == null || parsed.username.isNotEmpty() || parsed.password.isNotEmpty() || parsed.query != null || parsed.fragment != null)) {
                         status.text = "Enter an HTTP(S) URL without credentials, query or fragment"; return
@@ -5559,6 +5701,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val payload = JSONObject().put("integration", id).put("action", action)
                     .put("url", url.text.toString().trim()).put("secret", secret.text.toString())
+                traktSwitch?.let { payload.put("enabled", it.isChecked) }
                 username?.let { payload.put("username", it.text.toString()) }; path?.let { payload.put("downloadsPath", it.text.toString()) }
                 booksPathField?.let { payload.put("booksPath", it.text.toString().trim()) }
                 musicPathField?.let { payload.put("musicPath", it.text.toString().trim()) }
@@ -5620,6 +5763,7 @@ class MainActivity : AppCompatActivity() {
     private var youtubePodcastFilter = false
 
     private fun loadYouTube() {
+        if (!youtubeEnabled) { toast("YouTube is disabled on this server"); return }
         if (settings.isKids) {
             toast("YouTube is unavailable in Kids mode")
             return

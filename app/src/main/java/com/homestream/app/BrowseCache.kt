@@ -81,6 +81,11 @@ internal object BrowseCache {
             val length = file.length(); if (file.delete()) size -= length
         }
     }
+    fun remove(key: String) {
+        val id = hash(key)
+        synchronized(this) { values.remove(id)?.let { bytes -= it.json.length * 2 } }
+        synchronized(diskLock) { directory?.resolve("$id.json")?.delete() }
+    }
     fun clear() {
         synchronized(this) { values.clear(); bytes = 0 }
         synchronized(diskLock) { directory?.listFiles()?.forEach { it.delete() } }

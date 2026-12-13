@@ -109,4 +109,105 @@ class BrowseRegressionTest {
             }
         }
     }
+    @Test fun homeContinuationLoadsAfterStagedContentIsMovedOntoTheVisibleScreen() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"sections":[{"id":"recommended-for-you","title":"Recommended for You","items":[{"id":"tmdb-movie-991","tmdbId":991,"title":"Automatic recommendation","type":"Movie","source":"tmdb"}]}],"recommendationsPending":false}"""))
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+                val activity = controller.get()
+                ShadowDialog.getLatestDialog().dismiss()
+                api(activity, server)
+                invoke(activity, "shell")
+                val visible = MainActivity::class.java.getDeclaredField("content").apply { isAccessible = true }.get(activity) as android.widget.LinearLayout
+                val staged = android.widget.LinearLayout(activity).apply { orientation = android.widget.LinearLayout.VERTICAL }
+                invoke(activity, "attachHomeContinuation", JSONObject("""{"sections":[],"nextCursor":"fixture-cursor","recommendationsPending":true}"""), staged)
+                val sentinel = staged.getChildAt(0)
+                staged.removeView(sentinel)
+                visible.addView(sentinel)
+                val root = activity.findViewById<View>(android.R.id.content)
+                root.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
+                root.layout(0, 0, 360, 800)
+                root.viewTreeObserver.dispatchOnGlobalLayout()
+                waitUntil { descendants(visible).filterIsInstance<android.widget.TextView>().any { it.text.toString() == "Recommended for You" } }
+                val request = server.takeRequest(1, TimeUnit.SECONDS)!!
+                assertTrue(request.path!!.contains("cursor=fixture-cursor"))
+                assertFalse(descendants(visible).filterIsInstance<android.widget.TextView>().any { it.text.toString().contains("Load more recommendations") })
+            }
+        }
+    }
+
+    @Test fun expiredHomeCursorRecoversWithoutReplacingVisibleContentOrScroll() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"Feed expired"}"""))
+            server.enqueue(MockResponse().setBody("""{"sections":[{"id":"new-row","title":"Recovered recommendations","items":[{"id":"tmdb-movie-992","tmdbId":992,"title":"Recovered movie","type":"Movie","source":"tmdb"}]}],"recommendationsPending":false,"heroItems":[{"id":"unexpected-hero","title":"Do not replace the visible hero"}]}"""))
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+                val activity = controller.get(); ShadowDialog.getLatestDialog().dismiss(); api(activity, server)
+                invoke(activity, "shell")
+                val field = MainActivity::class.java.getDeclaredField("content").apply { isAccessible = true }
+                val visible = field.get(activity) as android.widget.LinearLayout
+                val marker = android.widget.TextView(activity).apply { text = "Already expanded row"; minHeight = 1600 }
+                visible.addView(marker)
+                val viewport = visible.parent as android.widget.ScrollView
+                val root = activity.findViewById<View>(android.R.id.content)
+                root.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
+                root.layout(0, 0, 360, 800)
+                viewport.scrollTo(0, 300)
+                val beforeScroll = viewport.scrollY
+                invoke(activity, "attachHomeContinuation", JSONObject("""{"sections":[{"id":"existing-row"}],"nextCursor":"expired","recommendationsPending":true}"""), visible)
+                root.viewTreeObserver.dispatchOnGlobalLayout()
+                waitUntil { descendants(visible).filterIsInstance<android.widget.TextView>().any { it.text.toString() == "Recovered recommendations" } }
+                assertSame(visible, field.get(activity)); assertSame(visible, marker.parent)
+                assertEquals(beforeScroll, viewport.scrollY)
+                val first = server.takeRequest(1, TimeUnit.SECONDS)!!
+                val recovery = server.takeRequest(1, TimeUnit.SECONDS)!!
+                assertEquals("expired", first.requestUrl!!.queryParameter("cursor"))
+                assertNull(recovery.requestUrl!!.queryParameter("cursor"))
+                val heroes = MainActivity::class.java.getDeclaredField("heroItems").apply { isAccessible = true }.get(activity) as List<*>
+                assertTrue(heroes.isEmpty())
+            }
+        }
+    }
+
+    @Test fun backgroundHomeRevalidationDoesNotCollapseExpandedRows() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"feedId":"fresh","sections":[],"recommendationsPending":false}""").setBodyDelay(300, TimeUnit.MILLISECONDS))
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+                val activity = controller.get(); ShadowDialog.getLatestDialog().dismiss(); api(activity, server)
+                val api = MainActivity::class.java.getDeclaredField("api").apply { isAccessible = true }.get(activity) as HomeStreamApi
+                val params = mapOf("pageSize" to "6")
+                val key = HomeStreamApi::class.java.getDeclaredMethod("cacheKey", String::class.java, Map::class.java).apply { isAccessible = true }.invoke(api, "home", params) as String
+                BrowseCache.put(key, JSONObject("""{"feedId":"cached","sections":[],"recommendationsPending":false}"""), seed = true)
+                invoke(activity, "loadTab", "home")
+                val field = MainActivity::class.java.getDeclaredField("content").apply { isAccessible = true }
+                val visible = field.get(activity) as android.widget.LinearLayout
+                val marker = android.widget.TextView(activity).apply { text = "Keep the expanded feed" }
+                visible.addView(marker)
+                waitUntil { api.cached("home", params)?.optString("feedId") == "fresh" }
+                repeat(5) { shadowOf(Looper.getMainLooper()).idleFor(20, TimeUnit.MILLISECONDS) }
+                assertSame(visible, field.get(activity)); assertSame(visible, marker.parent)
+                assertEquals("fresh", api.cached("home", params)?.optString("feedId"))
+            }
+        }
+    }
+
+    @Test fun serverFeatureUpdatesChangeNavigationWithoutReloadingTheScreen() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            val activity = controller.get(); ShadowDialog.getLatestDialog().dismiss()
+            invoke(activity, "shell")
+            val rootField = MainActivity::class.java.getDeclaredField("root").apply { isAccessible = true }
+            val contentField = MainActivity::class.java.getDeclaredField("content").apply { isAccessible = true }
+            val root = rootField.get(activity) as View
+            val content = contentField.get(activity) as android.widget.LinearLayout
+            val marker = android.widget.TextView(activity).apply { text = "Keep browsing" }; content.addView(marker)
+            var reloads = 0
+            MainActivity::class.java.getDeclaredField("screenLoader").apply { isAccessible = true }.set(activity, { reloads++ })
+            invoke(activity, "applyServerCapabilities", JSONObject().put("youtubeEnabled", false))
+            assertEquals(0, reloads); assertSame(root, rootField.get(activity)); assertSame(content, marker.parent)
+            val navigation = root.findViewById<View>(R.id.phone_bottom_navigation)
+            assertFalse(descendants(navigation).filterIsInstance<android.widget.TextView>().any { it.text == "YouTube" })
+            invoke(activity, "applyServerCapabilities", JSONObject().put("youtubeEnabled", true))
+            assertTrue(descendants(root.findViewById(R.id.phone_bottom_navigation)).filterIsInstance<android.widget.TextView>().any { it.text == "YouTube" })
+            assertSame(content, contentField.get(activity)); assertEquals(0, reloads)
+        }
+    }
+
 }

@@ -43,7 +43,10 @@ class HomeStreamApplication : Application() {
         observeCastProgress()
         playbackReports.launch { cacheDir.resolve("image_cache").takeIf { it.isDirectory }?.deleteRecursively() }
         val settings = ServerSettings(this)
-        val imageClient = HomeStreamApi(settings).mediaClient()
+        val imageClient = HomeStreamApi(settings).mediaClient().newBuilder()
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 6; maxRequestsPerHost = 4 })
+            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
 
         Coil.setImageLoader(
             ImageLoader.Builder(this)

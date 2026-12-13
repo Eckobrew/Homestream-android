@@ -174,4 +174,25 @@ class HomeStreamApiTest {
         assertEquals("https://home.example/api/mobile/v1/stream/torrent?tmdbId=123", api.absolute("/api/stream/torrent?tmdbId=123"))
         assertEquals("https://other.example/api/stream/torrent?tmdbId=123", api.absolute("https://other.example/api/stream/torrent?tmdbId=123"))
     }
+    @Test fun expiredHomeCursorCanBeRemovedFromMemoryAndDiskWithoutClearingOtherPages() = runBlocking {
+        val directory = java.nio.file.Files.createTempDirectory("homestream-home-invalidation").toFile()
+        BrowseCache.initialize(directory)
+        try {
+            MockWebServer().use { server ->
+                val api = HomeStreamApi(settings(server.url("/").toString()))
+                val params = mapOf("pageSize" to "6")
+                server.enqueue(MockResponse().setBody("""{"sections":[],"nextCursor":"expired-cursor"}"""))
+                api.call("home", params)
+                server.enqueue(MockResponse().setBody("""{"item":{"id":"preserved"}}"""))
+                api.call("media/preserved")
+                assertTrue(api.cacheFresh("home", params))
+                api.invalidate("home", params)
+                assertNull(api.cached("home", params))
+                assertFalse(api.cacheFresh("home", params))
+                assertNull(api.diskCached("home", params))
+                assertNotNull(api.cached("media/preserved"))
+            }
+        } finally { BrowseCache.clear(); directory.deleteRecursively() }
+    }
+
 }

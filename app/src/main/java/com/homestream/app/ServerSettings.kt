@@ -55,6 +55,8 @@ class ServerSettings(context: Context, private val keyProvider: (() -> SecretKey
             }
         }
 
+    val televisionDevice: Boolean get() = (appContext.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+
     override var baseUrl: String
         get() = effectiveUrl
         set(value) { prefs.edit().putString("url", value.trim().trimEnd('/')).apply() }

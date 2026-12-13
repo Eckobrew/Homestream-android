@@ -37,6 +37,7 @@ class HomeStreamApi(private val settings: ConnectionSettings) {
     }
     fun cached(path: String, params: Map<String, String> = emptyMap()): JSONObject? =
         if (BrowseCache.supported(path)) BrowseCache.get(cacheKey(path, params)) else null
+    fun invalidate(path: String, params: Map<String, String> = emptyMap()) = BrowseCache.remove(cacheKey(path, params))
     fun cacheSeeded(path: String, params: Map<String, String> = emptyMap()) = BrowseCache.seeded(cacheKey(path, params))
     fun cacheFresh(path: String, params: Map<String, String> = emptyMap()) = BrowseCache.fresh(cacheKey(path, params), path)
     suspend fun diskCached(path: String, params: Map<String, String> = emptyMap()): JSONObject? = withContext(Dispatchers.IO) {
@@ -57,7 +58,7 @@ class HomeStreamApi(private val settings: ConnectionSettings) {
         val cache = if (body == null && method == null && BrowseCache.supported(path)) cacheKey(path, params) else null
         fun remember(value: JSONObject): JSONObject {
             if (cache != null) BrowseCache.put(cache, value)
-            if (body != null && path in setOf("watched", "profiles") || (body != null && path == "progress" && body.optBoolean("isStopped"))) BrowseCache.clear()
+            if (body != null && (path in setOf("watched", "profiles") || (path == "recommendations" && body.optString("action") in setOf("rating", "setup", "setupDone", "reset"))) || (body != null && path == "progress" && body.optBoolean("isStopped"))) BrowseCache.clear()
             return value
         }
         try {
@@ -89,6 +90,12 @@ class HomeStreamApi(private val settings: ConnectionSettings) {
         params.forEach { (key, value) -> url.addQueryParameter(key, value) }
         val request = Request.Builder().url(url.build()).header("Authorization", "Bearer $token")
             .header("Accept", "application/json")
+            .header("x-homestream-context", JSONObject().apply {
+                val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+                put("period", if (hour < 6) "night" else if (hour < 12) "morning" else if (hour < 18) "afternoon" else "evening")
+                put("device", if ((settings as? ServerSettings)?.televisionDevice == true) "tv" else "mobile")
+                put("language", java.util.Locale.getDefault().toLanguageTag())
+            }.toString())
         if (method == "DELETE") {
             if (body != null) {
                 val payload = JSONObject(body.toString()).put("userId", profile)
@@ -228,6 +235,7 @@ class HomeStreamApi(private val settings: ConnectionSettings) {
         stopped: Boolean = false,
         started: Boolean = false,
         recordedAtMs: Long? = null,
+        sessionId: String? = null, recommendation: JSONObject? = null,
     ) = call(
         "progress",
         body = JSONObject()
@@ -236,6 +244,6 @@ class HomeStreamApi(private val settings: ConnectionSettings) {
             .put("isPaused", paused)
             .put("isStopped", stopped)
             .put("isStarted", started)
-            .apply { if (recordedAtMs != null && recordedAtMs > 0L) put("recordedAt", recordedAtMs) }
+            .apply { if (sessionId != null) put("sessionId", sessionId); if (recommendation != null) put("recommendation", recommendation); if (recordedAtMs != null && recordedAtMs > 0L) put("recordedAt", recordedAtMs) }
     )
 }

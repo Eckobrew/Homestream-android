@@ -55,6 +55,16 @@ class MediaHubTest {
             assertFalse(labelsAll.contains("Requested"))
         }
     }
+    @Test fun disabledYouTubeIsRemovedFromBottomNavigation() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            val activity = controller.get(); ShadowDialog.getLatestDialog().dismiss()
+            MainActivity::class.java.getDeclaredField("youtubeEnabled").apply { isAccessible = true }.setBoolean(activity, false)
+            invoke(activity, "shell")
+            val nav = descendants(activity.window.decorView).last { it.id == R.id.phone_bottom_navigation }
+            val labels = descendants(nav).filterIsInstance<TextView>().map { it.text.toString() }
+            assertEquals(listOf("Home", "Music", "Books", "Settings"), labels)
+        }
+    }
     @Test fun musicLibraryPaginatesAndSearchUsesCatalogQuery() {
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
