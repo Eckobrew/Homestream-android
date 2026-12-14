@@ -12,7 +12,7 @@ object RecommendationTelemetry {
     private val shown = ConcurrentHashMap<String, Long>()
     fun item(item: Media, row: String, profile: String): Media {
         val key = "$profile|$row|${item.id}"
-        val origin = origins.getOrPut(key) { JSONObject().put("id", java.util.UUID.randomUUID().toString()).put("rowId", row.take(120)) }
+        val origin = item.json.optJSONObject("recommendation") ?: origins.getOrPut(key) { JSONObject().put("id", java.util.UUID.randomUUID().toString()).put("rowId", row.take(120)) }
         if (origins.size > 2000) origins.keys.take(500).forEach { origins.remove(it); shown.remove(it) }
         return Media(JSONObject(item.json.toString()).put("recommendation", origin))
     }

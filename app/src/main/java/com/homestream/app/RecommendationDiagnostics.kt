@@ -41,8 +41,8 @@ internal object RecommendationDiagnostics {
                 val evals = p.optLong("shadowEvaluated")
                 val evalLine = if (evals > 0) {
                     val brier = if (!p.isNull("onlineBrier") && !p.isNull("baselineBrier"))
-                        String.format(Locale.getDefault(), " · Brier %.3f → %.3f", p.optDouble("baselineBrier"), p.optDouble("onlineBrier")) else ""
-                    "Shadow ($evals outcomes): online ${p.optLong("onlineWins")} · baseline ${p.optLong("baselineWins")} · ties ${p.optLong("ties")}$brier"
+                        String.format(Locale.getDefault(), " · prior/model Brier %.3f → %.3f", p.optDouble("baselineBrier"), p.optDouble("onlineBrier")) else ""
+                    "Shadow ($evals outcomes): online ${p.optLong("onlineWins")} · initial prior ${p.optLong("baselineWins")} · ties ${p.optLong("ties")}$brier"
                 } else "No evaluated live outcomes yet."
                 val weights = p.objects("weights").joinToString(" · ") { w ->
                     val diff = w.optDouble("weight") - w.optDouble("prior")
@@ -51,8 +51,26 @@ internal object RecommendationDiagnostics {
                 add("${p.optString("profile")}: ${number(p.optLong("updates"))} updates (${number(p.optLong("positives"))} pos / ${number(p.optLong("negatives"))} neg)\n$evalLine\n$weights")
             }
         }
+        val standalone = d.optJSONObject("standaloneRecommender")
+        val learnedRows = standalone?.let { engine -> buildList {
+            add(if (engine.optBoolean("trainingOnly", true)) "Learning-only: predictions do not change recommendations or automatic requests." else "Stage: ${engine.optJSONObject("stageConfig")?.optString("stage")}")
+            add("${number(engine.optLong("paramCount"))} parameters · ${engine.optInt("featureCount")} features · all accounts/profiles")
+            add("Observational metrics, not a controlled trial. Production ranks are not probabilities.")
+            engine.objects("models").forEach { p ->
+                val brier = if (p.isNull("v2Brier")) "Not measured" else String.format(Locale.getDefault(), "%.3f", p.optDouble("v2Brier"))
+                val promotion = p.optJSONObject("promotion")
+                add("${p.optString("profile")}: ${number(p.optLong("updates"))} updates · ${number(p.optLong("shadowEvaluated"))} evaluated outcomes · v2 Brier $brier\n${promotion?.optString("reason") ?: "Collecting evidence"}")
+            }
+            engine.objects("textEncoderShadow").forEach { t ->
+                add("${t.optString("profileId")}: fixed hashed-text features vs MiniLM · ${number(t.optLong("sharedCatalogTitles"))} shared titles · ${t.optInt("holdoutCount")} held-out watches. Small content-only comparison, not live accuracy.")
+            }
+            engine.optJSONObject("dataset")?.objects("trainingJobs")?.forEach { j ->
+                add("Training ${j.optString("profile_id")}: ${j.optString("state")}${if (j.isNull("error")) "" else " · ${j.optString("error")}"}")
+            }
+        } }
         return listOfNotNull(
             Section("MiniLM", mini), Section("Offline evaluation", offline),
+            learnedRows?.let { Section("System recommender · learning", it) },
             if (onlineRows.isNotEmpty()) Section("Online ranker", onlineRows) else null,
             Section("Worker & API", listOf("Worker: ${worker.optString("status", "Not measured")}", "Worker memory: ${memory(if (worker.isNull("rssBytes")) null else worker.optDouble("rssBytes"))}", "Heartbeat: ${time(worker.optLong("updated"))}", "API memory: ${memory(api.optDouble("rssBytes"))}", "API uptime: ${api.optLong("uptimeSeconds") / 60} minutes", d.objects("jobs").joinToString(" · ") { "${it.optString("state")}: ${it.optInt("count")}" }.ifBlank { "No jobs in the last 24 hours" })),
             Section("Artwork cache", listOf("${number(artwork.optLong("entries"))} indexed images", "${memory(artwork.optDouble("bytes"))} / ${memory(artwork.optDouble("limitBytes"))}", "Server disk cache; browsing and prefetch measurements are separate.")),
