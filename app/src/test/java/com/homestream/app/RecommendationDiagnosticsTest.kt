@@ -7,6 +7,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecommendationDiagnosticsTest {
+    @Test fun rankingEvaluationShowsCollectionAndNullableMetricsHonestly() {
+        val payload = JSONObject().put("diagnostics", JSONObject().put("rankingEvaluation", JSONObject().put("snapshots", 2).put("report", JSONObject.NULL)))
+        val collecting = RecommendationDiagnostics.sections(payload).first { it.title == "End-to-end ranking evaluation" }
+        assertTrue(collecting.rows.any { it.contains("24-hour") })
+        val report = JSONObject().put("passed", false).put("evaluated", 1).put("holdoutTitles", 0)
+            .put("arms", JSONObject().put("baseline", JSONObject().put("recall50", JSONObject.NULL)))
+            .put("reasons", JSONArray().put("Need more held-out watches"))
+        payload.getJSONObject("diagnostics").getJSONObject("rankingEvaluation").put("report", report)
+        val rows = RecommendationDiagnostics.sections(payload).first { it.title == "End-to-end ranking evaluation" }.rows
+        assertTrue(rows.any { it.contains("Not approved") })
+        assertTrue(rows.any { it.contains("Need more held-out watches") })
+        assertTrue(rows.any { it.contains("Recall@50 Not measured") })
+        assertTrue(rows.none { it.contains("NaN") })
+    }
     @Test fun fallsBackWhenBackendHasNoDiagnosticsPayload() {
         val sections = RecommendationDiagnostics.sections(JSONObject())
         assertEquals(1, sections.size)
@@ -53,7 +67,7 @@ class RecommendationDiagnosticsTest {
                 )))
 
         val sections = RecommendationDiagnostics.sections(payload)
-        assertEquals(9, sections.size)
+        assertEquals(10, sections.size)
         val miniLm = sections.first { it.title == "MiniLM" }
         assertTrue(miniLm.rows.any { it.contains("Mode: shadow") })
         assertTrue(miniLm.rows.any { it.contains("Nathan: 16 / 1,200") })

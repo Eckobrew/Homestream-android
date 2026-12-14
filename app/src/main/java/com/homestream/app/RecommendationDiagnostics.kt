@@ -19,6 +19,34 @@ internal object RecommendationDiagnostics {
         latest.forEach { mini.add("${it.optString("profile")}: ${number(it.optLong("scored"))} / ${number(it.optLong("candidates"))} candidates scored · ${time(it.optLong("observed"))}") }
         if (latest.isEmpty()) mini.add("No shadow run recorded yet.")
         val evaluation = model.optJSONObject("evaluation")
+        val ranking = d.optJSONObject("rankingEvaluation")
+        val rankingReport = ranking?.optJSONObject("report")
+        val rankingRows = buildList {
+            add("${ranking?.optInt("snapshots") ?: 0} saved snapshots · ${ranking?.optInt("retentionDays", 7) ?: 7}-day retention")
+            add("Frozen homepage rankings versus subsequent 2+ minute watches. Does not change live recommendations.")
+            if (rankingReport == null) {
+                add("Collecting data. Each snapshot needs a full 24-hour outcome window; the idle worker refreshes hourly.")
+            } else {
+                add(if (rankingReport.optBoolean("passed")) "Offline checks passed — controlled live trial still required" else "Not approved — collecting evidence or a check has failed")
+                add("${rankingReport.optInt("evaluated")} evaluated / ${rankingReport.optInt("opportunities")} mature snapshots · ${rankingReport.optInt("pending")} pending · ${rankingReport.optInt("holdoutTitles")} distinct held-out profile/title pairs")
+                add("Serving parity: ${rankingReport.optBoolean("servingParity")} · ${rankingReport.optInt("candidateMisses")} watches outside candidate pool")
+                rankingReport.optJSONArray("reasons")?.let { reasons -> for (i in 0 until reasons.length()) add(reasons.optString(i)) }
+                val arms = rankingReport.optJSONObject("arms")
+                fun metric(obj: JSONObject?, key: String): String = if (obj == null || obj.isNull(key) || !obj.optDouble(key).isFinite()) "Not measured" else percent(obj.optDouble(key))
+                listOf("baseline" to "Production baseline", "minilm" to "Baseline + MiniLM", "learned" to "Learned shadow ranker").forEach { (key, label) ->
+                    val arm = arms?.optJSONObject(key)
+                    add("$label: Recall@20 ${metric(arm, "recall20")} · Recall@50 ${metric(arm, "recall50")} · NDCG@10 ${metric(arm, "ndcg10")}")
+                }
+                val confidence = rankingReport.optJSONObject("recallLift95")
+                add(if (confidence == null) "MiniLM lift: not enough mature opportunities for a confidence interval" else "MiniLM Recall@50 lift, 95% interval: ${metric(confidence, "lower")} to ${metric(confidence, "upper")}")
+                rankingReport.objects("profiles").forEach { p ->
+                    val metrics = p.optJSONObject("arms")
+                    val name = ranking?.optJSONObject("profileNames")?.optString(p.optString("profileId"), p.optString("profileId")) ?: p.optString("profileId")
+                    add("$name (${if (p.optBoolean("isKids")) "Kids" else "Adult"}): ${p.optInt("heldoutTitles")} held-out titles · baseline / MiniLM / learned Recall@50: ${metric(metrics?.optJSONObject("baseline"), "recall50")} / ${metric(metrics?.optJSONObject("minilm"), "recall50")} / ${metric(metrics?.optJSONObject("learned"), "recall50")}")
+                }
+                add("Generated ${time(rankingReport.optLong("generatedAt"))}. Replay excludes provider retrieval and inference. Observational comparison, not a randomised trial.")
+            }
+        }
         val offline = if (evaluation == null) listOf("Offline evaluation report is not configured.") else listOf(
             "Content-only comparison — not live ranking accuracy",
             "Recall@${evaluation.optInt("recallAt")}: lexical ${percent(evaluation.optDouble("baselineRecall"))} → MiniLM ${percent(evaluation.optDouble("semanticRecall"))}",
@@ -70,6 +98,7 @@ internal object RecommendationDiagnostics {
         } }
         return listOfNotNull(
             Section("MiniLM", mini), Section("Offline evaluation", offline),
+            Section("End-to-end ranking evaluation", rankingRows),
             learnedRows?.let { Section("System recommender · learning", it) },
             if (onlineRows.isNotEmpty()) Section("Online ranker", onlineRows) else null,
             Section("Worker & API", listOf("Worker: ${worker.optString("status", "Not measured")}", "Worker memory: ${memory(if (worker.isNull("rssBytes")) null else worker.optDouble("rssBytes"))}", "Heartbeat: ${time(worker.optLong("updated"))}", "API memory: ${memory(api.optDouble("rssBytes"))}", "API uptime: ${api.optLong("uptimeSeconds") / 60} minutes", d.objects("jobs").joinToString(" · ") { "${it.optString("state")}: ${it.optInt("count")}" }.ifBlank { "No jobs in the last 24 hours" })),
