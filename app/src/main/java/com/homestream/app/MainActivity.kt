@@ -3330,7 +3330,7 @@ class MainActivity : AppCompatActivity() {
         val foundServers = mutableListOf<DiscoveredServer>()
         discoveryJob = NetworkDiscovery.startDiscovery(lifecycleScope) { s ->
             runOnUiThread {
-                if (foundServers.any { it.url == s.url }) return@runOnUiThread
+                if (foundServers.any { it.url == s.url || (!s.serverId.isNullOrBlank() && it.serverId == s.serverId) }) return@runOnUiThread
                 foundServers.add(s)
                 scanStatus.text = "✓ Found (${foundServers.size})"
 

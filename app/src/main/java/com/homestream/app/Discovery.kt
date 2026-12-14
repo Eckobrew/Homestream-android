@@ -9,19 +9,64 @@ data class DiscoveredServer(
     val name: String,
     val url: String,
     val host: String,
-    val isLocal: Boolean = true
+    val isLocal: Boolean = true,
+    val serverId: String? = null
 )
+
+internal class DiscoveryDeduplicator {
+    private val probedEndpoints = mutableSetOf<String>()
+    private val acceptedEndpoints = mutableSetOf<String>()
+    private val acceptedServerIds = mutableSetOf<String>()
+
+    @Synchronized
+    fun claimProbe(canonicalEndpoint: String): Boolean = probedEndpoints.add(canonicalEndpoint.lowercase())
+
+    @Synchronized
+    fun accept(canonicalEndpoint: String, serverId: String?): Boolean {
+        val endpointKey = canonicalEndpoint.lowercase()
+        val idKey = serverId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (endpointKey in acceptedEndpoints) return false
+        if (idKey != null && idKey in acceptedServerIds) return false
+        acceptedEndpoints.add(endpointKey)
+        if (idKey != null) acceptedServerIds.add(idKey)
+        return true
+    }
+}
 
 object NetworkDiscovery {
     private val probeDispatcher = Executors.newFixedThreadPool(48).asCoroutineDispatcher()
+
+    internal fun canonicalHost(host: String, resolver: (String) -> String? = ::resolveIpv4): String {
+        val trimmed = host.trim()
+        if (trimmed.isEmpty()) return trimmed
+        if (isIpv4Literal(trimmed)) return trimmed
+        return resolver(trimmed)?.takeIf { it.isNotBlank() } ?: trimmed
+    }
+
+    private fun isIpv4Literal(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            val value = part.toIntOrNull()
+            value != null && value in 0..255 && value.toString() == part
+        }
+    }
+
+    private fun resolveIpv4(host: String): String? = try {
+        InetAddress.getAllByName(host)
+            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+            ?.hostAddress
+    } catch (_: Exception) {
+        null
+    }
 
     fun startDiscovery(
         scope: CoroutineScope,
         onServerFound: (DiscoveredServer) -> Unit
     ): Job {
-        val seenUrls = mutableSetOf<String>()
+        val dedup = DiscoveryDeduplicator()
         return scope.launch(probeDispatcher) {
-            // 1. Check common local hosts and default test endpoints immediately
+            // 1. Check common local hosts and default endpoints immediately, resolving aliases to their IPv4 target
             val commonHosts = listOf(
                 "192.168.1.1",
                 "192.168.0.1",
@@ -32,7 +77,8 @@ object NetworkDiscovery {
 
             commonHosts.forEach { host ->
                 launch {
-                    probeServer("http://$host:3000", host, onServerFound, seenUrls)
+                    val resolvedHost = canonicalHost(host)
+                    probeServer("http://$resolvedHost:3000", resolvedHost, onServerFound, dedup)
                 }
             }
 
@@ -45,7 +91,7 @@ object NetworkDiscovery {
                     val batchJobs = (batchStart until (batchStart + 32).coerceAtMost(255)).map { hostNum ->
                         launch {
                             val ip = "$subnet.$hostNum"
-                            probeServer("http://$ip:3000", ip, onServerFound, seenUrls)
+                            probeServer("http://$ip:3000", ip, onServerFound, dedup)
                         }
                     }
                     batchJobs.joinAll()
@@ -58,13 +104,12 @@ object NetworkDiscovery {
         url: String,
         host: String,
         onServerFound: (DiscoveredServer) -> Unit,
-        seenUrls: MutableSet<String>,
+        dedup: DiscoveryDeduplicator,
         defaultName: String = "HomeStream Server"
     ) {
         val cleanUrl = url.trimEnd('/')
-        synchronized(seenUrls) {
-            if (seenUrls.contains(cleanUrl)) return
-        }
+        val canonicalEndpoint = "${canonicalHost(host)}:3000"
+        if (!dedup.claimProbe(canonicalEndpoint)) return
 
         val conn = (URL("$cleanUrl/api/mobile/v1/discovery").openConnection() as HttpURLConnection).apply {
             connectTimeout = 1200; readTimeout = 1200; requestMethod = "GET"
@@ -75,8 +120,9 @@ object NetworkDiscovery {
             if (conn.responseCode != 200) return
             val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
             if (!json.optString("appName").equals("HomeStream", ignoreCase = true) && json.optInt("apiVersion") != 1) return
-            val server = DiscoveredServer(json.optString("appName", defaultName), cleanUrl, host, true)
-            synchronized(seenUrls) { if (seenUrls.add(cleanUrl)) onServerFound(server) }
+            val serverId = json.optString("serverId").trim().ifEmpty { null }
+            val server = DiscoveredServer(json.optString("appName", defaultName), cleanUrl, host, true, serverId)
+            if (dedup.accept(canonicalEndpoint, serverId)) onServerFound(server)
         } catch (_: Exception) {
             // Unrelated services and unreachable addresses are ignored.
         } finally { conn.disconnect() }
